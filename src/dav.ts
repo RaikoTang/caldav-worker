@@ -13,21 +13,22 @@ import {
 import {
   changesSince,
   createCalendar,
-  currentSeq,
   deleteCalendar,
   deleteObject,
   findUidConflict,
   getCalendar,
   getCalendars,
   getObject,
+  multiget,
   listObjects,
   putObject,
   updateCalendarProps,
   type ListFilter,
 } from './db';
 import { parseIcs } from './ical';
+import { candidates, eventMatcher, ExpansionLimit } from './occurrences';
 import { sha1Hex } from './auth';
-import type { Calendar, Env, Res, User } from './types';
+import type { Calendar, CalObject, Env, Res, User } from './types';
 
 const XML_HEADERS = { 'Content-Type': 'application/xml; charset=utf-8' };
 const ICS_HEADERS = { 'Content-Type': 'text/calendar; charset=utf-8' };
@@ -142,7 +143,7 @@ export async function handlePropfind(env: Env, req: Request, res: Res): Promise<
         targets.push({ kind: 'home', user: res.user });
         break;
       case 'home': {
-        const cals = await getCalendars(env.DB, res.user.id);
+        const cals = await getCalendars(env.DB, res.user);
         for (const cal of cals) targets.push({ kind: 'calendar', user: res.user, cal });
         break;
       }
@@ -221,10 +222,12 @@ async function reportMultiget(
 ): Promise<Response> {
   const mode = requestedProps(root);
   const hrefs = children(root, NS.DAV, 'href').map((h) => h.text.trim());
+  const uris = hrefs.map(h => uriFromHref(h, res.user.username, res.cal.slug));
+  const objects = await multiget(env.DB, res.cal.id, uris.filter((u): u is string => !!u));
   const parts: string[] = [];
-  for (const href of hrefs) {
-    const uri = uriFromHref(href, res.user.username, res.cal.slug);
-    const obj = uri ? await getObject(env.DB, res.cal.id, uri) : null;
+  for (const [i, href] of hrefs.entries()) {
+    const uri = uris[i];
+    const obj = uri ? objects.get(uri) : null;
     if (!obj) {
       parts.push(
         responseXml(href, '<D:status>HTTP/1.1 404 Not Found</D:status>'),
@@ -278,7 +281,17 @@ async function reportQuery(
 ): Promise<Response> {
   const mode = requestedProps(root);
   const filter = parseQueryFilter(root);
-  const objs = await listObjects(env.DB, res.cal.id, filter);
+  let objs = await listObjects(env.DB, res.cal.id, candidates(filter));
+  if (filter.component === 'VEVENT' && (filter.start !== undefined || filter.end !== undefined)) {
+    try {
+      const matches = eventMatcher(filter, env.DEFAULT_TIMEZONE || 'Asia/Shanghai',
+        child(root, NS.CALDAV, 'timezone')?.text.trim());
+      objs = objs.filter(obj => matches(obj.data!));
+    } catch (e) {
+      if (e instanceof ExpansionLimit) return davError(507, '<D:number-of-matches-within-limits/>');
+      return davError(403, '<C:valid-calendar-data/>');
+    }
+  }
   const parts = objs.map((obj) =>
     buildResponse({ kind: 'object', user: res.user, cal: res.cal, uri: obj.uri, obj }, mode),
   );
@@ -291,12 +304,17 @@ async function reportSync(
   res: Extract<Res, { kind: 'calendar' }>,
 ): Promise<Response> {
   const mode = requestedProps(root);
-  const tokenText = child(root, NS.DAV, 'sync-token')?.text.trim() ?? '';
+  const token = child(root, NS.DAV, 'sync-token');
+  if (!token) return davError(403, '<D:valid-sync-token/>');
+  const tokenText = token.text.trim();
   const parsed = tokenText ? parseSyncToken(tokenText) : null;
-  // Unknown or foreign tokens fall back to a full resync from zero.
-  const since = parsed && parsed.calId === res.cal.id ? parsed.seq : 0;
-
-  const changes = await changesSince(env.DB, res.cal.id, since);
+  if (tokenText && (!parsed || parsed.calId !== res.cal.id || parsed.seq > res.cal.seq ||
+      tokenText !== syncToken(res.cal.id, parsed.seq))) {
+    return davError(403, '<D:valid-sync-token/>');
+  }
+  // RFC 6578 §3.4: only incremental sync includes removed member URLs.
+  const changes = parsed ? await changesSince(env.DB, res.cal.id, parsed.seq)
+                         : await listObjects(env.DB, res.cal.id);
   let maxSeq = res.cal.seq;
   const parts: string[] = [];
   for (const obj of changes) {
@@ -367,7 +385,7 @@ export async function handleCalendarGet(
 }
 
 export async function handleHomeGet(env: Env, user: User): Promise<Response> {
-  const cals = await getCalendars(env.DB, user.id);
+  const cals = await getCalendars(env.DB, user);
   const lines = cals.map((c) => `${calHref(user.username, c.slug)}  ${c.displayname}`);
   return new Response(
     `Calendars for ${user.username}:\n\n${lines.join('\n')}\n`,
@@ -378,6 +396,15 @@ export async function handleHomeGet(env: Env, user: User): Promise<Response> {
 // ---------------------------------------------------------------------------
 // PUT
 // ---------------------------------------------------------------------------
+
+function conditionsMet(req: Request, existing: CalObject | null): boolean {
+  const match = req.headers.get('If-Match');
+  if (match !== null && (!existing || (match.trim() !== '*' &&
+      !match.split(',').some(tag => tag.trim() === existing.etag)))) return false;
+  const none = req.headers.get('If-None-Match');
+  return !existing || none === null || (none.trim() !== '*' &&
+    !none.split(',').some(tag => tag.trim().replace(/^W\//, '') === existing.etag));
+}
 
 export async function handlePut(
   env: Env,
@@ -408,31 +435,10 @@ export async function handlePut(
 
   const existing = await getObject(env.DB, cal.id, uri);
 
-  const ifMatch = req.headers.get('If-Match');
-  if (ifMatch !== null) {
-    if (!existing) return new Response(null, { status: 412 });
-    const tags = ifMatch.split(',').map((t) => t.trim());
-    if (!tags.includes('*') && !tags.includes(existing.etag)) {
-      return new Response(null, { status: 412 });
-    }
-  }
-  const ifNoneMatch = req.headers.get('If-None-Match');
-  if (ifNoneMatch !== null && ifNoneMatch.trim() === '*' && existing) {
-    return new Response(null, { status: 412 });
-  }
-
-  const conflict = await findUidConflict(env.DB, cal.id, parsed.uid, uri);
-  if (conflict) {
-    return davError(
-      409,
-      `<C:no-uid-conflict><D:href>${escapeXml(
-        objHref(user.username, cal.slug, conflict),
-      )}</D:href></C:no-uid-conflict>`,
-    );
-  }
+  if (!conditionsMet(req, existing)) return new Response(null, { status: 412 });
 
   const etag = `"${await sha1Hex(body)}"`;
-  await putObject(
+  const saved = await putObject(
     env.DB,
     cal.id,
     uri,
@@ -442,7 +448,16 @@ export async function handlePut(
     parsed.component,
     parsed.firstOccurrence,
     parsed.lastOccurrence,
+    existing,
   );
+  if (!saved) {
+    const conflict = await findUidConflict(env.DB, cal.id, parsed.uid, uri);
+    if (conflict) {
+      const href = escapeXml(objHref(user.username, cal.slug, conflict));
+      return davError(409, `<C:no-uid-conflict><D:href>${href}</D:href></C:no-uid-conflict>`);
+    }
+    return new Response(null, { status: 412 });
+  }
 
   return new Response(null, {
     status: existing ? 204 : 201,
@@ -456,13 +471,14 @@ export async function handlePut(
 
 export async function handleObjectDelete(
   env: Env,
+  req: Request,
   cal: Calendar,
-  uri: string,
+  existing: CalObject | null,
 ): Promise<Response> {
-  const existing = await getObject(env.DB, cal.id, uri);
+  if (!conditionsMet(req, existing)) return new Response(null, { status: 412 });
   if (!existing) return new Response('not found\n', { status: 404 });
-  await deleteObject(env.DB, cal.id, uri);
-  return new Response(null, { status: 204 });
+  const removed = await deleteObject(env.DB, cal.id, existing);
+  return new Response(null, { status: removed ? 204 : 412 });
 }
 
 export async function handleCalendarDelete(env: Env, cal: Calendar): Promise<Response> {

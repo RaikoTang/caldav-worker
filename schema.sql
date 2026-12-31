@@ -39,4 +39,5 @@ CREATE TABLE IF NOT EXISTS objects (
 
 CREATE INDEX IF NOT EXISTS idx_objects_cal_seq ON objects (calendar_id, seq);
 CREATE INDEX IF NOT EXISTS idx_objects_cal_uid ON objects (calendar_id, uid);
+CREATE UNIQUE INDEX IF NOT EXISTS live_calendar_uid ON objects (calendar_id, uid) WHERE deleted = 0;
 CREATE INDEX IF NOT EXISTS idx_calendars_user ON calendars (user_id);

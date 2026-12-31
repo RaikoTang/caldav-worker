@@ -4,9 +4,10 @@ compatibility_date = "2025-11-01"
 workers_dev = true
 
 # Number of PBKDF2 iterations for password hashing/verification.
-# Lower this (e.g. to 30000) if you hit free-tier CPU limits (error 1102),
-# or raise it on a paid plan.
 [vars]
+DEFAULT_TIMEZONE = "Asia/Shanghai"
+# Optional D1 account IDs. See FORK.zh-CN.md before enabling.
+# ASSISTANT_BINDING = { loginId = 2, ownerId = 1, calendarIds = [1, 3] }
 PBKDF2_ITERATIONS = "100000"
 
 [[d1_databases]]

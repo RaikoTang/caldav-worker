@@ -1,15 +1,15 @@
-# caldav-worker
+# caldav-worker — calendar interoperability fork
+
+Based on [scottlinse/caldav-worker at e75e57a0](https://github.com/scottlinse/caldav-worker/tree/e75e57a0e955525a7df00201d362226636cdb3fa), AGPL-3.0. See [中文说明与升级检查表](FORK.zh-CN.md) for migration, testing and the optional assistant account.
 
 A small CalDAV server that runs entirely on Cloudflare Workers with D1 as
 storage — the same deployment shape as
 [warden-worker](https://github.com/qaz741wsd856/warden-worker), but for
 calendars instead of passwords. One worker, one D1 database, no servers to
-keep alive, and it fits comfortably in the free tier for personal use.
+keep alive. Measure Worker CPU usage with your calendar history before choosing a plan.
 
-It is written in TypeScript with zero runtime dependencies. CalDAV is mostly
-XML and iCalendar string handling plus Web Crypto, all of which the Workers
-runtime provides natively, so there is no WASM toolchain or framework
-involved — `src/` is the whole server.
+The TypeScript Worker uses `ical.js` for VEVENT recurrence filtering and
+`@date-fns/tz` for IANA time zones without embedded VTIMEZONE definitions.
 
 ## What works
 
@@ -19,11 +19,10 @@ are stored byte-for-byte as uploaded and served back verbatim with strong
 ETags; If-Match / If-None-Match preconditions are honored. The server
 implements PROPFIND (depth 0/1, prop/allprop/propname), PROPPATCH
 (displayname, description, Apple calendar-color), calendar-multiget,
-calendar-query with time-range filtering (including a conservative RRULE
-window so recurring events are never missed), and RFC 6578 sync-collection
+calendar-query with VEVENT time-range filtering, and RFC 6578 sync-collection
 with tombstones, which is what DAVx5 and Thunderbird/Betterbird use for fast
 incremental sync. UID uniqueness is enforced per calendar (409 with the
-conflicting href, as the spec requires). A plain GET on a calendar collection
+conflicting href). A plain GET on a calendar collection
 returns a merged `.ics` export of the whole calendar, handy for read-only
 subscriptions or backups. Users are managed through a token-protected admin
 API, passwords are stored as PBKDF2-SHA256, and verified credentials are
@@ -33,10 +32,22 @@ cached per-isolate so steady-state requests skip the key derivation cost.
 
 No scheduling or invitations (iTIP/iMIP — no emails get sent), no CardDAV
 (contacts), no attachments, no WebDAV locking (LOCK/UNLOCK return 405, which
-clients handle fine), no server-side recurrence expansion, and no shared or
-public calendars beyond the per-user model. These are the features that turn
-a weekend-sized CalDAV server into a monster; every mainstream client works
-without them for personal calendar sync.
+clients handle differently), no public calendar sharing or automatic meeting delivery.
+Range matching expands instances internally but returns the original resource.
+VTODO and VJOURNAL retain coarse filtering. Literal MKCALENDAR fails in the
+tested workerd runtimes. Use extended MKCOL or provision calendars through the
+admin API. Real iPhone discovery, background fetch and alerts still need device tests.
+
+## Upgrading and local tests
+
+Use `npm ci`, `npm run check` and `npm test` (Node 24, Bash, curl and Git; set
+`BASH_EXE` if necessary). Tests use a temporary local D1 instance and synthetic
+events. For existing installations, export a backup, resolve any duplicate live
+UIDs per calendar, then apply `migrations/0001_calendar_interop.sql` before
+updating. Fresh installations already have the index in `schema.sql`.
+Set `DEFAULT_TIMEZONE` for floating and all-day times (default `Asia/Shanghai`).
+At 10,000 expanded instances per resource a query may return 507; never infer
+availability from an unsuccessful query.
 
 ## Deploy
 
@@ -104,13 +115,12 @@ and the full calendar URL, e.g. `https://cal.example.com/c/scott/default/`.
 Discovery from the bare hostname also works in recent versions.
 
 Apple Calendar (macOS/iOS): add a CalDAV account with Advanced settings if
-needed; server `cal.example.com`, the rest is discovered.
+needed; use the HTTPS hostname, e.g. `cal.example.com`.
 
 One caveat: Cloudflare's HTTP front end rejects the literal `MKCALENDAR`
 verb (501) before it reaches the worker, so clients that create calendars
 with that exact method can't — use the admin API or any client that speaks
-RFC 5689 extended MKCOL, which this server supports. Everything else
-(PROPFIND, REPORT, PUT, etc.) passes through fine.
+RFC 5689 extended MKCOL, which this server supports.
 
 ## Migrating from Radicale
 
@@ -129,23 +139,15 @@ It uploads every `.ics` in the directory and reports anything that failed.
 
 ## Operational notes
 
-Workers free tier allows 10 ms CPU per request. PBKDF2 at the default
-100,000 iterations eats most of that, which is the same constraint
-warden-worker solves with Durable Objects; here a per-isolate auth cache
-(10 minutes) makes it a non-issue in steady state, since only the first
-request after a cold start pays the derivation cost. If you ever see 1102
-(CPU exceeded) errors on busy cold starts, either lower `PBKDF2_ITERATIONS`
-in `wrangler.toml` (it is a tradeoff against offline cracking of the D1
-contents) or move to the $5/mo paid plan, which raises the limit to 30 s.
+Measure cold-start authentication, recurrence filtering and full sync on
+Cloudflare. Check plan CPU limits and timing for large reports before rollout.
 
 Back up the database with `npx wrangler d1 export caldav --remote
 --output=backup.sql`. Restoring is `wrangler d1 execute` with that file.
 
 For local development: `npm run db:init:local` then `npm run dev` starts the
-server on `http://127.0.0.1:8787` with the admin token from `.dev.vars`
-(default `dev-admin-token`). `npm test` runs the end-to-end suite — it boots
-a throwaway local instance and exercises discovery, auth, CRUD, reports,
-sync and the admin API (50 assertions).
+server on `http://127.0.0.1:8787` with an optional admin token from `.dev.vars`.
+The admin API is disabled when `ADMIN_TOKEN` is unset.
 
 ## Layout
 
@@ -156,9 +158,11 @@ src/dav.ts            PROPFIND, REPORT, PUT/GET/DELETE, MKCALENDAR/MKCOL, PROPPA
 src/props.ts          WebDAV/CalDAV property rendering
 src/xml.ts            namespace-aware XML parser (no dependencies)
 src/ical.ts           minimal iCalendar parse: UID, component, time window
+src/occurrences.ts    precise VEVENT overlap and timezone matching
 src/auth.ts           Basic auth, PBKDF2, per-isolate credential cache
 src/db.ts             all SQL, atomic seq bumps via batched writes
 src/admin.ts          token-protected user/calendar management
-test/e2e.sh           end-to-end tests against wrangler dev
+test/e2e.sh           upstream protocol assertions
+test/interop.test.mjs local Worker, concurrency, recurrence and migration tests
 scripts/import-ics.sh bulk importer for Radicale-style .ics directories
 ```

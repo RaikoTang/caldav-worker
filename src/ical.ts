@@ -82,8 +82,8 @@ export function parseLine(line: string): IcsProp | null {
 
 /**
  * Convert an iCalendar DATE or DATE-TIME value to epoch seconds.
- * Floating and TZID-qualified times are approximated as UTC; that is fine for
- * the coarse range filter (clients re-filter precisely on their side).
+ * This is only the coarse SQL index. occurrences.ts widens the range before
+ * doing the precise time zone and recurrence check for VEVENT queries.
  */
 export function icsDateToEpoch(value: string): number | null {
   const v = value.trim();
@@ -257,5 +257,8 @@ export function parseIcs(text: string): ParsedIcs {
   }
 
   if (openEnded) last = MAX_TIME;
+  // RDATE may precede DTSTART. A range override can shift the final instance.
+  if (instances.some(inst => prop(inst, 'RDATE'))) first = null;
+  if (instances.some(inst => prop(inst, 'RECURRENCE-ID')?.params.RANGE)) last = null;
   return { uid, component, firstOccurrence: first, lastOccurrence: last };
 }

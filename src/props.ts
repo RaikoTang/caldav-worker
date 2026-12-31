@@ -140,7 +140,10 @@ export function renderProp(res: Res, ns: string, name: string): string | null {
         if (res.kind === 'root' || res.kind === 'principal') return null;
         return (
           '<D:current-user-privilege-set>' +
-          PRIVILEGES.map((p) => `<D:privilege><D:${p}/></D:privilege>`).join('') +
+          PRIVILEGES.filter(p => !res.user.calendarIds || p === 'read' ||
+            (res.kind === 'object' && p === 'write-content') ||
+            (res.kind === 'calendar' && (p === 'bind' || p === 'unbind')))
+            .map((p) => `<D:privilege><D:${p}/></D:privilege>`).join('') +
           '</D:current-user-privilege-set>'
         );
       case 'supported-report-set':

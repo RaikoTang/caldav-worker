@@ -1,5 +1,9 @@
 export interface Env {
   DB: D1Database;
+  /** Default zone for floating dates and all-day events. */
+  DEFAULT_TIMEZONE?: string;
+  /** Optional dedicated app login mapped to selected calendar IDs of one owner. */
+  ASSISTANT_BINDING?: { loginId: number; ownerId: number; calendarIds: number[] };
   /** Bearer token for /admin. Admin API is disabled when unset. */
   ADMIN_TOKEN?: string;
   /** PBKDF2 iteration count (string var). Defaults to 100000. */
@@ -10,6 +14,7 @@ export interface User {
   id: number;
   username: string;
   password_hash: string;
+  calendarIds?: number[];
   created_at: number;
 }
 

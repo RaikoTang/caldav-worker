@@ -1,15 +1,12 @@
 #!/usr/bin/env bash
-# End-to-end tests: boots `wrangler dev` against a fresh local D1 database and
-# exercises discovery, auth, PUT/GET/DELETE, reports, sync and admin endpoints.
+# Run by interop.test.mjs against its disposable local Worker and D1 database.
 set -u
 
-cd "$(dirname "$0")/.."
-
-BASE="http://127.0.0.1:8787"
-ADMIN="dev-admin-token"
+BASE="${1:?Run npm test to start an isolated local Worker}"
+[[ "$BASE" =~ ^http://127\.0\.0\.1:[0-9]+$ ]] || exit 1
+ADMIN="local-only-test"
 USER="scott"
 PASS_PW="correct-horse-battery"
-LOG=/tmp/wrangler-dev.log
 
 PASS=0
 FAIL=0
@@ -40,40 +37,11 @@ not() { # not <name> <unwanted-substring> <haystack>
 req() {
   local method="$1" path="$2"
   shift 2
-  STATUS=$(curl -s -o /tmp/e2e_body -D /tmp/e2e_hdrs -w '%{http_code}' \
+  STATUS=$(curl --noproxy '*' -s -o e2e_body -D e2e_hdrs -w '%{http_code}' \
     -X "$method" "$BASE$path" "$@")
-  BODY=$(cat /tmp/e2e_body)
-  HDRS=$(cat /tmp/e2e_hdrs)
+  BODY=$(cat e2e_body)
+  HDRS=$(cat e2e_hdrs)
 }
-
-cleanup() {
-  [[ -n "${WRANGLER_PID:-}" ]] && kill "$WRANGLER_PID" 2>/dev/null
-  pkill -f workerd 2>/dev/null
-  true
-}
-trap cleanup EXIT
-
-# --- Boot ------------------------------------------------------------------
-echo "# resetting local D1 state"
-rm -rf .wrangler/state
-CI=1 WRANGLER_SEND_METRICS=false npx wrangler d1 execute caldav --local \
-  --file=./schema.sql >/dev/null 2>&1 || { echo "schema init failed"; exit 1; }
-
-echo "# starting wrangler dev (log: $LOG)"
-CI=1 WRANGLER_SEND_METRICS=false npx wrangler dev --port 8787 >"$LOG" 2>&1 &
-WRANGLER_PID=$!
-
-ready=0
-for _ in $(seq 1 60); do
-  if curl -s -o /dev/null -m 2 "$BASE/"; then ready=1; break; fi
-  sleep 1
-done
-if [[ $ready -ne 1 ]]; then
-  echo "wrangler dev never became ready; last log lines:"
-  tail -20 "$LOG"
-  exit 1
-fi
-echo "# server up"
 
 AUTH=(-u "$USER:$PASS_PW")
 
@@ -215,7 +183,7 @@ sync_body() {
 
 req REPORT /c/scott/default/ "${AUTH[@]}" --data-binary "$(sync_body '')"
 t "initial sync lists event-1" "event-1.ics" "$BODY"
-TOKEN1=$(grep -o 'urn:caldav-worker:sync/[0-9]*/[0-9]*' /tmp/e2e_body | head -1)
+TOKEN1=$(grep -o 'urn:caldav-worker:sync/[0-9]*/[0-9]*' e2e_body | head -1)
 t "initial sync yields a token" "urn:caldav-worker:sync/" "$TOKEN1"
 
 EVENT2='BEGIN:VCALENDAR
@@ -237,7 +205,7 @@ t "PUT second event -> 201" "201" "$STATUS"
 req REPORT /c/scott/default/ "${AUTH[@]}" --data-binary "$(sync_body "$TOKEN1")"
 t "incremental sync includes event-2" "event-2.ics" "$BODY"
 not "incremental sync excludes unchanged event-1" "event-1.ics" "$BODY"
-TOKEN2=$(grep -o 'urn:caldav-worker:sync/[0-9]*/[0-9]*' /tmp/e2e_body | head -1)
+TOKEN2=$(grep -o 'urn:caldav-worker:sync/[0-9]*/[0-9]*' e2e_body | head -1)
 
 # --- UID conflict ---------------------------------------------------------------
 req PUT /c/scott/default/event-1-dup.ics "${AUTH[@]}" \

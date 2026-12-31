@@ -17,7 +17,7 @@ import type { Env, Res, User } from './types';
 
 const DAV_HEADER = '1, 3, calendar-access, extended-mkcol';
 const ALLOW =
-  'OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, REPORT, MKCALENDAR, MKCOL';
+  'OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, REPORT, MKCOL';
 
 function options(): Response {
   return new Response(null, {
@@ -52,6 +52,18 @@ function crossUserForbidden(authedAs: string, owner: string): Response {
     `forbidden: authenticated as '${authedAs}' but this resource belongs to '${owner}'\n`,
     { status: 403 },
   );
+}
+
+// A separate app login uses the owner's canonical DAV URLs. Bind numeric IDs
+// so deleting/recreating a calendar or account does not transfer the grant.
+async function davIdentity(env: Env, login: User): Promise<User | null> {
+  const grant = env.ASSISTANT_BINDING;
+  if (!grant || login.id !== grant.loginId) return login;
+  if (login.id === grant.ownerId || !Array.isArray(grant.calendarIds)) return null;
+  const owner = await env.DB.prepare('SELECT id, username FROM users WHERE id = ?1')
+    .bind(grant.ownerId).first<Pick<User, 'id' | 'username'>>();
+  if (!owner) return null;
+  return { ...login, ...owner, calendarIds: grant.calendarIds };
 }
 
 const INFO_PAGE = `caldav-worker - a small CalDAV server on Cloudflare Workers
@@ -98,8 +110,10 @@ async function route(req: Request, env: Env): Promise<Response> {
     });
   }
 
-  const user = await authenticate(env, req);
-  if (!user) return unauthorized();
+  const login = await authenticate(env, req);
+  if (!login) return unauthorized();
+  const user = await davIdentity(env, login);
+  if (!user) return new Response(null, {status: 403});
 
   // --- Root ---------------------------------------------------------------
   if (!segs.length) {
@@ -140,6 +154,18 @@ async function route(req: Request, env: Env): Promise<Response> {
 
     const slug = segs[2];
     const cal = await getCalendar(env.DB, user.id, slug);
+    if (user.calendarIds) {
+      if (!cal || !user.calendarIds.includes(cal.id)) return notFound();
+      if (segs.length === 3 && !['GET','HEAD','REPORT','PROPFIND'].includes(req.method)) {
+        return new Response(null, { status: 403 });
+      }
+      if (req.method === 'PUT' || req.method === 'DELETE') {
+        const creating = req.method === 'PUT' && req.headers.get('If-None-Match') === '*';
+        if (!creating && !/^"[^"\r\n]+"$/.test(req.headers.get('If-Match') || '')) {
+          return new Response(null, { status: 428 });
+        }
+      }
+    }
 
     // Calendar collection
     if (segs.length === 3) {
@@ -187,7 +213,7 @@ async function route(req: Request, env: Env): Promise<Response> {
         );
       }
       case 'DELETE':
-        return handleObjectDelete(env, cal, uri);
+        return handleObjectDelete(env, req, cal, obj);
       case 'PROPFIND': {
         if (!obj) return notFound();
         return handlePropfind(env, req, { kind: 'object', user, cal, uri, obj });
